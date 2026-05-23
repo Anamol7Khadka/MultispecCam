@@ -1,0 +1,15 @@
+{
+  "coefficients": [
+    0.1562753036437247,
+    -0.31255060728747186
+  ],
+  "n_references": 2,
+  "pixel_values": [
+    2,
+    249
+  ],
+  "temperatures": [
+    0.0,
+    38.6
+  ]
+}
