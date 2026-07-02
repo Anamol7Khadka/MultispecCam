@@ -1,0 +1,19 @@
+# Core imaging and computer vision
+opencv-python==4.8.1.78
+numpy==1.24.3
+
+# Raspberry Pi camera interface
+picamera2==0.3.17
+
+# Linux video device access
+linuxpy==0.2.0
+
+# Image display and GUI (optional, for development)
+# matplotlib==3.7.2
+
+# Data processing (optional, for advanced analysis)
+# scipy==1.11.2
+# pandas==2.0.3
+
+# Scientific computing (optional)
+# scikit-image==0.21.0

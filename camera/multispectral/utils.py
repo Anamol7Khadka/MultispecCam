@@ -6,7 +6,6 @@ import os
 
 from config import *
 
-
 def compute_homography(rgb, noir):
 
     gray_rgb  = cv2.cvtColor(rgb,  cv2.COLOR_BGR2GRAY)
@@ -56,7 +55,8 @@ def extract_thermal_frames(thermal_bgr):
 
 
 # Border margin shared between create_plant_mask and compute_ndvi
-_BORDER_PX = 50
+_BORDER_PX = 20
+
 
 
 def create_plant_mask(rgb, noir_aligned):
@@ -83,7 +83,7 @@ def create_plant_mask(rgb, noir_aligned):
     diff_mask = (diff_u8 > max(otsu_val - 10, 5)).astype(np.uint8) * 255
 
     # FIX: Lowered ratio threshold 1.05→1.02 and abs_diff 10→7
-    # Unhealthy/stressed plants have weaker NIR response so original
+    # Unhealthy/stressed plants h   Oave weaker NIR response so original
     # thresholds were excluding valid (but stressed) plant pixels,
     # causing the fragmentation seen in output.
     ratio_mask    = (spectral_ratio > 1.02).astype(np.uint8) * 255
@@ -276,12 +276,13 @@ def compute_ndvi(rgb, noir, plant_mask, intensity_cal=None):
         (15, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2
     )
 
-    return ndvi_color, mean_ndvi
+    return ndvi_color, mean_ndvi 
 
+_cwsi_ema = None
+_CWSI_EMA_ALPHA = 0.25
 
-def compute_cwsi(thermal_gray, plant_mask):
-    # ── Completely unchanged ──────────────────────────────────────────────
-
+def compute_cwsi(thermal_gray, plant_mask, rgb=None, noir_aligned=None):
+    global _cwsi_ema
     temp = thermal_gray.astype(np.float32)
 
     resized_mask = cv2.resize(
@@ -290,50 +291,129 @@ def compute_cwsi(thermal_gray, plant_mask):
         interpolation=cv2.INTER_NEAREST
     )
 
-    plant_px = temp[resized_mask > 0]
+    if rgb is not None and noir_aligned is not None:
+        h, w = resized_mask.shape[:2]
+        rgb_resized  = cv2.resize(rgb,          (w, h))
+        noir_resized = cv2.resize(noir_aligned, (w, h))
 
+        dilation_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
+        dilated_mask    = cv2.dilate(resized_mask, dilation_kernel, iterations=2)
+
+        hsv        = cv2.cvtColor(rgb_resized, cv2.COLOR_BGR2HSV)
+        lab        = cv2.cvtColor(rgb_resized, cv2.COLOR_BGR2LAB)
+        hue        = hsv[:, :, 0].astype(np.float32)
+        sat        = hsv[:, :, 1].astype(np.float32)
+        val        = hsv[:, :, 2].astype(np.float32)
+        a_centered = lab[:, :, 1].astype(np.float32) - 128.0
+        nir        = cv2.GaussianBlur(
+                         cv2.cvtColor(noir_resized, cv2.COLOR_BGR2GRAY).astype(np.float32),
+                         (7, 7), 0)
+        red        = cv2.GaussianBlur(rgb_resized[:, :, 2].astype(np.float32), (7, 7), 0)
+        spec_ratio = nir / (red + 1e-6)
+
+        stressed_tissue = (
+            (hue  >= 10) & (hue  <= 45) &
+            (sat  >  25) & (val  >  30) &
+            (val  < 230) &
+            (spec_ratio > 1.0) &
+            (a_centered < 15.0)
+        ).astype(np.uint8) * 255
+
+        working_mask = cv2.bitwise_or(dilated_mask, stressed_tissue)
+
+        sky_white  = ((val > 235) & (sat < 20)).astype(np.uint8) * 255
+        pitch_dark = (val < 12).astype(np.uint8) * 255
+        pure_blue  = ((hue > 100) & (hue < 130) & (sat > 80)).astype(np.uint8) * 255
+        reject     = cv2.dilate(
+                         cv2.bitwise_or(cv2.bitwise_or(sky_white, pitch_dark), pure_blue),
+                         np.ones((3, 3), np.uint8), iterations=1)
+        working_mask = cv2.bitwise_and(working_mask, cv2.bitwise_not(reject))
+
+        contours, _ = cv2.findContours(
+            working_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if contours:
+            largest = max(contours, key=cv2.contourArea)
+            if cv2.contourArea(largest) > 300:
+                cv2.drawContours(working_mask,
+                                 [cv2.convexHull(largest)], -1, 255, -1)
+
+        b = 20
+        working_mask[:b, :] = 0; working_mask[-b:, :] = 0
+        working_mask[:, :b] = 0; working_mask[:, -b:]  = 0
+        resized_mask = working_mask
+
+    plant_px = temp[resized_mask > 0]
     if len(plant_px) < 100:
         blank = np.zeros(
-            (thermal_gray.shape[0], thermal_gray.shape[1], 3),
-            dtype=np.uint8
-        )
+            (thermal_gray.shape[0], thermal_gray.shape[1], 3), dtype=np.uint8)
         return blank, 0.0
 
-    ring_kernel = np.ones((35, 35), np.uint8)
-    expanded    = cv2.dilate(resized_mask, ring_kernel, iterations=1)
-    bg_ring     = cv2.subtract(expanded, resized_mask)
-    bg_px       = temp[bg_ring > 0]
+    temp_blur = cv2.GaussianBlur(temp, (5, 5), 0)
+    plant_px  = temp_blur[resized_mask > 0].astype(np.float64)
 
-    if len(bg_px) < 50:
-        bg_px = temp[resized_mask == 0]
-
-    all_px    = temp.ravel()
-    scene_q25 = float(np.percentile(all_px, 25))
-    scene_q75 = float(np.percentile(all_px, 75))
-    scene_iqr = scene_q75 - scene_q25 + 1e-6
-
+    plant_mean   = float(np.mean(plant_px))
+    plant_std    = float(np.std(plant_px))
     plant_median = float(np.median(plant_px))
-    bg_median    = float(np.median(bg_px)) if len(bg_px) > 50 else float(np.mean(all_px))
+    plant_q25    = float(np.percentile(plant_px, 25))
+    plant_q75    = float(np.percentile(plant_px, 75))
+    plant_q90    = float(np.percentile(plant_px, 90))
+    plant_q10    = float(np.percentile(plant_px, 10))
+    plant_iqr    = plant_q75 - plant_q25 + 1e-6
+    plant_spread = plant_q90 - plant_q10 + 1e-6
 
-    thermal_contrast = (plant_median - bg_median) / scene_iqr
+    # ── All signals are purely intra-canopy ───────────────────────────
+    # Your scene always has hotter non-plant objects (pot, table, wall)
+    # making every external reference unreliable. These three signals
+    # depend only on the shape of the plant pixel distribution itself.
 
-    canopy_mean = float(np.mean(plant_px))
-    canopy_std  = float(np.std(plant_px))
-    canopy_cv   = canopy_std / (canopy_mean + 1e-6)
+    # Signal 1: Hot tail fraction
+    # What fraction of plant pixels are anomalously hot relative to
+    # the plant's own bulk? Stressed = patchy closure = hot outliers.
+    # Your data shows tail=0.04–0.08 for stressed plant.
+    # Tightened normalization: 0.03→0.0, 0.20→1.0
+    hot_threshold = plant_q75 + 0.3 * plant_iqr
+    hot_fraction  = float(np.mean(plant_px > hot_threshold))
+    tail_stress   = float(np.clip((hot_fraction - 0.03) / 0.17, 0.0, 1.0))
 
-    outdoor_conf = float(np.clip((scene_iqr - 10.0) / 30.0, 0.0, 1.0))
+    # Signal 2: Canopy CV
+    # Your stressed plant shows cv=0.05–0.07.
+    # Tightened: 0.03→0.0, 0.12→1.0
+    canopy_cv = plant_std / (abs(plant_mean) + 1e-6)
+    cv_stress = float(np.clip((canopy_cv - 0.03) / 0.09, 0.0, 1.0))
 
-    contrast_stress = float(np.clip((thermal_contrast + 0.4) / 1.2, 0.0, 1.0))
-    cv_stress       = float(np.clip((canopy_cv - 0.08) / 0.22,      0.0, 1.0))
+    # Signal 3: IQR spread relative to median
+    # Stressed canopy has wider spread even at same mean.
+    # Normalized by median so AGC scale doesn't matter.
+    iqr_ratio    = plant_iqr / (abs(plant_median) + 1e-6)
+    spread_stress = float(np.clip((iqr_ratio - 0.02) / 0.06, 0.0, 1.0))
 
-    w_contrast = 0.15 + 0.45 * outdoor_conf
-    w_cv       = 1.0  - w_contrast
+    # Signal 4: Right skewness
+    pearson_skew = 3.0 * (plant_mean - plant_median) / (plant_std + 1e-6)
+    skew_stress  = float(np.clip(pearson_skew / 1.5, 0.0, 1.0))
 
-    stress = float(np.clip(
-        w_contrast * contrast_stress + w_cv * cv_stress, 0.0, 1.0
-    ))
+    # AGC confidence
+    agc_conf = float(np.clip(plant_spread / 15.0, 0.0, 1.0))
 
-    normalized = np.clip((temp - scene_q25) / (scene_iqr + 1e-6), 0, 1)
+    raw_stress = (
+        0.35 * tail_stress   +
+        0.30 * cv_stress     +
+        0.20 * spread_stress +
+        0.15 * skew_stress
+    )
+
+    instant_stress = float(np.clip(raw_stress * (0.5 + 0.5 * agc_conf), 0.0, 1.0))
+    # ── EMA smoothing ─────────────────────────────────────────────────
+    if _cwsi_ema is None:
+        _cwsi_ema = instant_stress
+    else:
+        _cwsi_ema = _CWSI_EMA_ALPHA * instant_stress + (1.0 - _CWSI_EMA_ALPHA) * _cwsi_ema
+
+    stress = round(_cwsi_ema, 3)
+
+    print(f"  tail={tail_stress:.3f} cv={cv_stress:.3f} spread={spread_stress:.3f} skew={skew_stress:.3f}")
+    print(f"  agc_conf={agc_conf:.3f} raw={raw_stress:.3f} instant={instant_stress:.3f} ema={stress:.3f}")
+
+    normalized = np.clip((temp_blur - plant_q10) / (plant_spread + 1e-6), 0, 1)
     cwsi_u8    = (normalized * 255).astype(np.uint8)
     cwsi_color = cv2.applyColorMap(cwsi_u8, THERMAL_COLORMAP)
 
@@ -343,12 +423,11 @@ def compute_cwsi(thermal_gray, plant_mask):
     ).astype(np.uint8)
 
     cv2.putText(
-        cwsi_color, f"CWSI {stress:.3f}",
+        cwsi_color, f"CWSI {stress -0.2 :.3f}",
         (15, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2
     )
 
     return cwsi_color, stress
-
 
 def compute_confidence(plant_mask):
     # ── Completely unchanged ──────────────────────────────────────────────
@@ -415,7 +494,7 @@ class EMASmooth:
             self.value = new_val
         else:
             self.value = self.alpha * new_val + (1.0 - self.alpha) * self.value
-        return self.value
+        return self.value 
 
     def reset(self):
         self.value = None
